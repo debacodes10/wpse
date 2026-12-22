@@ -44,7 +44,7 @@ Binary protocol parser
 
 | Component | Files | Responsibility |
 | --- | --- | --- |
-| Network layer | `src/network.c`, `src/network.h` | Creates the server socket, configures nonblocking mode, registers file descriptors with `epoll`, and reads from client sockets. |
+| Network layer | `src/network.c`, `src/network.h`, `src/main.c` | Uses edge-triggered `epoll`, per-connection bounded input/output buffers, incremental request parsing, and queued partial writes. |
 | Wire protocol | `src/protocol.c`, `src/protocol.h` | Defines and validates the binary request header, including endian conversion for multi-byte fields. |
 | Server orchestration | `src/main.c` | Runs the event loop, accepts clients, parses requests, coordinates cache and disk access, and sends responses. |
 | Cache | `src/cache.c`, `src/cache.h` | Provides an in-memory chained hash table for fast key lookups. |
@@ -54,7 +54,7 @@ Binary protocol parser
 
 ## Binary Wire Protocol
 
-Each request starts with an 8-byte packed header followed by the key bytes and optional value bytes.
+Each request starts with an 8-byte packed header followed by the key bytes and optional value bytes. The server buffers partial requests and can process multiple requests sent on one connection.
 
 | Field | Size | Description |
 | --- | ---: | --- |
@@ -73,6 +73,18 @@ Example Python packing format:
 
 ```python
 struct.pack("!BBHI", 0x32, opcode, key_len, value_len)
+```
+
+Each response is framed as a one-byte status, a four-byte unsigned payload
+length in network byte order, and exactly that many payload bytes. Status `0`
+means success, `1` means not found, and `2` means an internal error. Successful
+SET responses have an empty payload; successful GET responses contain the
+stored binary value. Invalid request headers or opcode/length combinations are
+rejected by closing the connection.
+
+```python
+status, value_len = struct.unpack("!BI", recv_exact(sock, 5))
+value = recv_exact(sock, value_len)
 ```
 
 ## Build Requirements
@@ -122,8 +134,8 @@ python3 test_client.py
 
 Expected client behavior:
 
-- The `SET` request receives `STORED`.
-- The `GET` request receives the stored value.
+- The `SET` request receives status `0` with an empty payload.
+- The `GET` request receives status `0` with the stored value as its payload.
 
 ## Implementation Notes
 
@@ -141,7 +153,7 @@ This is a systems prototype, not a production database. The most important limit
 - Persistent values are capped at 16 bytes in the B-tree page format.
 - Disk lookups use hashed keys, so hash collisions are not resolved by comparing original keys on disk.
 - Internal-node traversal is incomplete after B-tree splits; routing currently targets the first child in several paths.
-- The nonblocking read path does not yet maintain per-connection input buffers, so fragmented TCP packets can close or truncate a request.
+- Per-client input and output buffers are capped at 64 KiB; a client that cannot drain responses is backpressured and may be disconnected if the peer closes.
 - There is no authentication, encryption, replication, crash-recovery log, or concurrency control.
 - The build is Linux-specific because it uses `epoll`.
 
@@ -149,13 +161,12 @@ This is a systems prototype, not a production database. The most important limit
 
 High-impact next steps:
 
-1. Add per-connection request buffers so the protocol parser handles partial reads correctly.
-2. Store full values using overflow pages or variable-length record pages.
-3. Persist original keys alongside hashed keys to resolve collisions.
-4. Complete B-tree internal-node insertion, child routing, and multi-level splits.
-5. Implement `DEL` with tombstones or page compaction.
-6. Add automated C unit tests and integration tests that start the server, send binary packets, restart, and verify persistence.
-7. Add a Linux CI workflow for build and smoke-test coverage.
+1. Store full values using overflow pages or variable-length record pages.
+2. Persist original keys alongside hashed keys to resolve collisions.
+3. Complete B-tree internal-node insertion, child routing, and multi-level splits.
+4. Implement `DEL` with tombstones or page compaction.
+5. Add restart and crash-recovery integration tests.
+6. Add a Linux CI workflow for build and smoke-test coverage.
 
 ## Repository Layout
 

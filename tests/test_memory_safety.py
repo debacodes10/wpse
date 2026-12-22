@@ -14,6 +14,21 @@ SERVER = ROOT / "engine_server"
 PORT = 8080
 
 
+def recv_exact(sock, length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            raise ConnectionError("connection closed before the response frame was complete")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_response(sock):
+    status, length = struct.unpack("!BI", recv_exact(sock, 5))
+    return status, recv_exact(sock, length)
+
+
 class MemorySafetyIntegrationTests(unittest.TestCase):
     def start_server(self, db_dir):
         server = subprocess.Popen(
@@ -52,14 +67,11 @@ class MemorySafetyIntegrationTests(unittest.TestCase):
             try:
                 with socket.create_connection(("127.0.0.1", PORT), timeout=1) as client:
                     client.sendall(struct.pack("!BBHI", 0x32, 0x02, len(key), len(value)) + key + value)
-                    self.assertEqual(client.recv(128), b"STORED\n")
+                    self.assertEqual(recv_response(client), (0, b""))
 
                 with socket.create_connection(("127.0.0.1", PORT), timeout=1) as client:
                     client.sendall(struct.pack("!BBHI", 0x32, 0x01, len(key), 0) + key)
-                    response = b""
-                    while len(response) < len(value) + 1:
-                        response += client.recv(len(value) + 1 - len(response))
-                    self.assertEqual(response, value + b"\n")
+                    self.assertEqual(recv_response(client), (0, value))
             finally:
                 self.stop_server(server)
 
@@ -72,10 +84,7 @@ class MemorySafetyIntegrationTests(unittest.TestCase):
                     header = struct.pack("!BBHI", 0x32, 0x02, 1, 0xFFFFFFFF)
                     client.sendall(header + b"k")
                     client.settimeout(0.5)
-                    try:
-                        client.recv(1)
-                    except (ConnectionError, socket.timeout):
-                        pass
+                    self.assertEqual(client.recv(1), b"")
 
                 self.assertIsNone(
                     server.poll(),
@@ -101,7 +110,7 @@ class MemorySafetyIntegrationTests(unittest.TestCase):
                         with client:
                             client.sendall(struct.pack("!BBHI", 0x32, opcode, key_length, value_length))
                             response = client.recv(128)
-                        self.assertEqual(response, b"ERR: INVALID_REQUEST\n")
+                        self.assertEqual(response, b"")
                 self.assertIsNone(server.poll(), "server exited after rejecting an invalid request")
             finally:
                 self.stop_server(server)

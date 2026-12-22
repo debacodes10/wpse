@@ -7,6 +7,22 @@ OP_GET = 0x01
 OP_SET = 0x02
 OP_DEL = 0x03
 
+
+def recv_exact(sock, length):
+    data = bytearray()
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            raise ConnectionError("server closed before completing a response frame")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def recv_response(sock):
+    status, value_len = struct.unpack("!BI", recv_exact(sock, 5))
+    return status, recv_exact(sock, value_len)
+
+
 def send_packet(ip, port, opcode, key, value=""):
     key_bytes = key.encode('utf-8')
     val_bytes = value.encode('utf-8') if isinstance(value, str) else value
@@ -34,8 +50,9 @@ def send_packet(ip, port, opcode, key, value=""):
             
             s.sendall(packet)
             
-            response = s.recv(1024)
-            print(f"Server Response: {response.decode('utf-8', errors='ignore').strip()}")
+            status, response = recv_response(s)
+            print(f"Server Response: status={status}, payload={response!r}")
+            return status, response
             
     except ConnectionRefusedError:
         print("Error: Could not connect to the engine server. Is it running?")
@@ -48,7 +65,11 @@ if __name__ == "__main__":
     print("--- Testing Storage Engine Wire Protocol ---")
     
     print("\n[Test 1] Sending valid SET command...")
-    send_packet(SERVER_IP, SERVER_PORT, OP_SET, "user_id", "10023")
+    set_status, _ = send_packet(SERVER_IP, SERVER_PORT, OP_SET, "user_id", "10023")
+    if set_status != 0:
+        sys.exit("SET failed")
     
     print("\n[Test 2] Sending valid GET command...")
-    send_packet(SERVER_IP, SERVER_PORT, OP_GET, "user_id")
+    get_status, value = send_packet(SERVER_IP, SERVER_PORT, OP_GET, "user_id")
+    if get_status != 0 or value != b"10023":
+        sys.exit("GET returned an unexpected response")
