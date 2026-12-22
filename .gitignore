@@ -10,6 +10,7 @@ engine_server
 .idea/
 *.swp
 *.swo
+__pycache__/
 
 # OS generated files
 .DS_Store

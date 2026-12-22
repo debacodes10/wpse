@@ -64,6 +64,11 @@ Each request starts with an 8-byte packed header followed by the key bytes and o
 | Value length | 4 bytes | Unsigned 32-bit length encoded in network byte order. |
 | Payload | Variable | Key bytes followed by value bytes. `GET` requests send only a key. |
 
+The current implementation accepts keys up to `MAX_KEY` (1024 bytes) and
+values up to `MAX_VAL` (16 bytes). The value limit matches the current fixed
+leaf record format; requests beyond either bound or with invalid opcode/length
+combinations are rejected before payload allocation.
+
 Example Python packing format:
 
 ```python
@@ -94,6 +99,13 @@ To remove build artifacts:
 make clean
 ```
 
+Run the integration tests and sanitizer build with:
+
+```bash
+make test
+make sanitize
+```
+
 ## Run
 
 Start the server:
@@ -117,7 +129,7 @@ Expected client behavior:
 
 - Keys are hashed to 64-bit integers before being written to the B-tree layer.
 - The in-memory cache stores full key strings and full value buffers.
-- The current B-tree page format stores up to 16 bytes per persisted value.
+- The current B-tree page format supports values up to 16 bytes; larger values are rejected.
 - The pager writes fixed 4 KB pages and calls `fsync` after disk mutations.
 - `engine.db` is the local backing file used by the storage engine.
 

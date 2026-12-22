@@ -5,6 +5,8 @@
 #include <stddef.h>
 
 #define MAGIC_BYTE 0x32
+#define MAX_KEY 1024U
+#define MAX_VAL 16U
 
 typedef enum {
     OP_GET = 0x01,
