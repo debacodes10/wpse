@@ -18,6 +18,10 @@ $(TARGET): $(OBJS)
 test: $(TARGET)
 	python3 -m unittest discover -s tests -v
 
+test-btree:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree.c src/btree.c src/pager.c -o /tmp/wpse-btree-test
+	/tmp/wpse-btree-test
+
 sanitize:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="$(CFLAGS) $(SANITIZER_FLAGS)" LDFLAGS="$(LDFLAGS) $(SANITIZER_FLAGS)" test
@@ -26,4 +30,4 @@ sanitize:
 clean:
 	rm -f src/*.o $(TARGET)
 
-.PHONY: all clean test sanitize
+.PHONY: all clean test test-btree sanitize
