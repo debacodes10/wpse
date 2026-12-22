@@ -42,19 +42,43 @@ int main(void) {
     CHECK(btf_node_page_init(node_page, BTF_PAGE_LEAF, 4, 99) == 0);
     static const uint8_t cell_a[] = {0x01, 0x02, 0x03};
     static const uint8_t cell_b[] = {0x04, 0x05};
-    CHECK(btf_node_page_append(node_page, cell_a, sizeof(cell_a)) == 0);
-    CHECK(btf_node_page_append(node_page, cell_b, sizeof(cell_b)) == 0);
     btf_node_page_t decoded_node;
     CHECK(btf_node_page_decode(node_page, 8, &decoded_node) == 0);
+    CHECK(btf_node_page_insert_at(&decoded_node, 0, cell_a, sizeof(cell_a)) == 0);
+    CHECK(btf_node_page_insert_at(&decoded_node, 1, cell_b, sizeof(cell_b)) == 0);
+    static const uint8_t cell_middle[] = {0x06, 0x07, 0x08, 0x09};
+    CHECK(btf_node_page_insert_at(&decoded_node, 1, cell_middle, sizeof(cell_middle)) == 0);
     CHECK(decoded_node.type == BTF_PAGE_LEAF && decoded_node.link == 4);
-    CHECK(decoded_node.cell_count == 2 && decoded_node.lsn == 99);
+    CHECK(decoded_node.cell_count == 3 && decoded_node.lsn == 99);
     const uint8_t *cell_out = NULL;
     uint16_t cell_len = 0;
-    CHECK(btf_node_page_get_cell(node_page, 0, &cell_out, &cell_len) == 0);
+    CHECK(btf_node_page_get_cell(&decoded_node, 0, &cell_out, &cell_len) == 0);
     CHECK(cell_len == sizeof(cell_a) && memcmp(cell_out, cell_a, cell_len) == 0);
-    CHECK(btf_node_page_get_cell(node_page, 1, &cell_out, &cell_len) == 0);
+    CHECK(btf_node_page_get_cell(&decoded_node, 1, &cell_out, &cell_len) == 0);
+    CHECK(cell_len == sizeof(cell_middle) && memcmp(cell_out, cell_middle, cell_len) == 0);
+    CHECK(btf_node_page_get_cell(&decoded_node, 2, &cell_out, &cell_len) == 0);
     CHECK(cell_len == sizeof(cell_b) && memcmp(cell_out, cell_b, cell_len) == 0);
-    CHECK(btf_node_page_get_cell(node_page, 2, &cell_out, &cell_len) < 0);
+    CHECK(btf_node_page_get_cell(&decoded_node, 3, &cell_out, &cell_len) < 0);
+
+    uint8_t replacement[240];
+    memset(replacement, 0x5C, sizeof(replacement));
+    CHECK(btf_node_page_replace(&decoded_node, 1, replacement, sizeof(replacement)) == 0);
+    uint16_t fragmented_free_start = decoded_node.free_start;
+    CHECK(btf_node_page_replace(&decoded_node, 1, cell_middle, sizeof(cell_middle)) == 0);
+    CHECK(btf_node_page_compact(&decoded_node) == 0);
+    CHECK(decoded_node.free_start > fragmented_free_start);
+    CHECK(btf_node_page_get_cell(&decoded_node, 1, &cell_out, &cell_len) == 0);
+    CHECK(cell_len == sizeof(cell_middle) && memcmp(cell_out, cell_middle, cell_len) == 0);
+
+    uint8_t oversized_cell[BTF_PAGE_SIZE];
+    memset(oversized_cell, 0xA7, sizeof(oversized_cell));
+    uint8_t before_failed_insert[BTF_PAGE_SIZE];
+    memcpy(before_failed_insert, node_page, sizeof(node_page));
+    CHECK(btf_node_page_insert_at(&decoded_node, 1, oversized_cell,
+                                  sizeof(oversized_cell)) < 0);
+    CHECK(memcmp(before_failed_insert, node_page, sizeof(node_page)) == 0);
+
+    CHECK(btf_node_page_decode(node_page, 8, &decoded_node) == 0);
     node_page[BTF_NODE_HEADER_SIZE] = 0;
     node_page[BTF_NODE_HEADER_SIZE + 1] = 0;
     CHECK(btf_node_page_decode(node_page, 8, &decoded_node) < 0);

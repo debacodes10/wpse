@@ -19,7 +19,6 @@
 #define MAX_EVENTS 64
 #define CACHE_SIZE 1024
 #define DB_FILE "engine.db"
-#define ROOT_PAGE_ID 1
 #define INPUT_BUFFER_CAP 65536U
 #define OUTPUT_BUFFER_CAP 65536U
 #define RESPONSE_HEADER_SIZE 5U
@@ -57,10 +56,10 @@ typedef struct client {
 
 static char listener_marker;
 
-uint64_t hash_string_to_u64(const char *str) {
+static uint64_t hash_bytes_to_u64(const uint8_t *bytes, size_t length) {
     uint64_t hash = 14695981039346656037ULL;
-    while (*str) {
-        hash ^= (uint64_t)(unsigned char)*str++;
+    for (size_t index = 0; index < length; index++) {
+        hash ^= bytes[index];
         hash *= 1099511628211ULL;
     }
     return hash;
@@ -122,28 +121,36 @@ static response_status_t execute_request(cache_t *cache, btree_t *tree,
     memcpy(key, payload, header->key_len);
     key[header->key_len] = '\0';
 
+    const uint8_t *key_bytes = payload;
     const uint8_t *value = payload + header->key_len;
-    uint64_t btree_key = hash_string_to_u64(key);
+    uint64_t btree_key = hash_bytes_to_u64(key_bytes, header->key_len);
+    bool cacheable = memchr(key_bytes, '\0', header->key_len) == NULL;
     *value_len_out = 0;
 
     if (header->opcode == OP_SET) {
-        if (btree_insert(tree, btree_key, value, header->val_len) < 0) {
+        if (btree_insert(tree, btree_key, key_bytes, header->key_len,
+                         value, header->val_len) < 0) {
             return RESPONSE_ERROR;
         }
-        if (cache_set(cache, key, value, header->val_len) < 0) return RESPONSE_ERROR;
+        if (cacheable && cache_set(cache, key, value, header->val_len) < 0) {
+            return RESPONSE_ERROR;
+        }
         return RESPONSE_OK;
     }
 
     if (header->opcode == OP_GET) {
-        cache_node_t *node = cache_get(cache, key);
+        cache_node_t *node = cacheable ? cache_get(cache, key) : NULL;
         if (node != NULL) {
             *value_len_out = node->val_len;
             if (*value_len_out > 0) memcpy(value_out, node->value, *value_len_out);
             return RESPONSE_OK;
         }
 
-        if (btree_get(tree, btree_key, value_out, value_len_out)) {
-            if (cache_set(cache, key, value_out, *value_len_out) < 0) return RESPONSE_ERROR;
+        if (btree_get(tree, btree_key, key_bytes, header->key_len,
+                      value_out, value_len_out)) {
+            if (cacheable && cache_set(cache, key, value_out, *value_len_out) < 0) {
+                return RESPONSE_ERROR;
+            }
             return RESPONSE_OK;
         }
         return RESPONSE_NOT_FOUND;
@@ -348,7 +355,7 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
-    btree_t *tree = btree_open(pager, ROOT_PAGE_ID);
+    btree_t *tree = btree_open(pager);
     if (tree == NULL) {
         perror("Failed to initialize B-tree");
         cache_free(cache);

@@ -168,10 +168,12 @@ the hash and original key bytes. Values up to 256 bytes fit inline; larger
 values reference overflow pages. The format decoder rejects unsupported
 versions and out-of-range page references.
 
-The server's current B-tree operations still use the legacy page layout until
-the leaf-operation migration is complete. During the later multi-page split
-implementation, a crash between page writes can leave the tree inconsistent;
-that risk remains until a WAL is implemented.
+The server now uses the versioned format for metadata and root-leaf operations.
+Legacy files are refused without modification. This checkpoint supports a
+single leaf only: `MAX_VAL` remains 16 bytes, and neither splits nor overflow
+chains are active yet. During the later multi-page split implementation, a
+crash between page writes can leave the tree inconsistent; that risk remains
+until a WAL is implemented.
 
 ## Roadmap
 

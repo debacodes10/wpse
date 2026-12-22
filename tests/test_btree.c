@@ -8,7 +8,6 @@
 #include "pager.h"
 
 #define TEST_KEY_COUNT 10000U
-#define TEST_ROOT_PAGE 1U
 #define TEST_MAX_VALUE 4096U
 
 static void fail_at(const char *expression, int line) {
@@ -53,7 +52,7 @@ int main(void) {
 
     pager_t *pager = pager_open(database_path);
     CHECK(pager != NULL);
-    btree_t *tree = btree_open(pager, TEST_ROOT_PAGE);
+    btree_t *tree = btree_open(pager);
     CHECK(tree != NULL);
 
     for (uint32_t index = 0; index < TEST_KEY_COUNT; index++) {
@@ -61,8 +60,16 @@ int main(void) {
         uint16_t key_len = 0;
         make_key(index, key, &key_len);
         uint32_t value = index;
-        CHECK(btree_insert(tree, test_hash(key, key_len), key, key_len,
-                           (const uint8_t *)&value, sizeof(value)) == 0);
+        if (btree_insert(tree, test_hash(key, key_len), key, key_len,
+                         (const uint8_t *)&value, sizeof(value)) != 0) {
+            free(tree);
+            CHECK(pager_close(pager) == 0);
+            CHECK(unlink(database_path) == 0);
+            CHECK(rmdir(directory) == 0);
+            fprintf(stderr, "10k harness halted at insert index %" PRIu32
+                            ": leaf capacity reached before split support\n", index);
+            return EXIT_FAILURE;
+        }
     }
 
     uint8_t long_keys[128][1024];
@@ -129,7 +136,7 @@ int main(void) {
 
     pager = pager_open(database_path);
     CHECK(pager != NULL);
-    tree = btree_open(pager, TEST_ROOT_PAGE);
+    tree = btree_open(pager);
     CHECK(tree != NULL);
     CHECK(btree_check(tree));
 

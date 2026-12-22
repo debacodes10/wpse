@@ -141,7 +141,7 @@ int btf_node_page_init(uint8_t page[BTF_PAGE_SIZE], btf_page_type_t type,
     return 0;
 }
 
-int btf_node_page_decode(const uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
+int btf_node_page_decode(uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
                          btf_node_page_t *node) {
     if (page == NULL || node == NULL) return -1;
     btf_page_type_t type = (btf_page_type_t)page[4];
@@ -182,6 +182,7 @@ int btf_node_page_decode(const uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
         }
     }
 
+    node->page = page;
     node->type = type;
     node->link = link;
     node->cell_count = count;
@@ -190,37 +191,151 @@ int btf_node_page_decode(const uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
     return 0;
 }
 
-int btf_node_page_append(uint8_t page[BTF_PAGE_SIZE], const uint8_t *cell,
-                         uint16_t cell_len) {
-    if (page == NULL || cell == NULL || cell_len == 0) return -1;
-    btf_node_page_t node;
-    if (btf_node_page_decode(page, UINT64_MAX, &node) < 0) return -1;
-
-    size_t new_free_end = (size_t)node.free_end + BTF_NODE_SLOT_SIZE;
-    if ((size_t)node.free_start < (size_t)cell_len + new_free_end) return -1;
-    uint16_t new_offset = (uint16_t)(node.free_start - cell_len);
-    memcpy(page + new_offset, cell, cell_len);
-    uint8_t *slot = page + node.free_end;
-    write_u16(slot, new_offset);
-    write_u16(slot + 2, cell_len);
-    write_u16(page + BTF_NODE_COUNT_OFFSET, (uint16_t)(node.cell_count + 1U));
-    write_u16(page + BTF_NODE_FREE_START_OFFSET, new_offset);
-    write_u16(page + BTF_NODE_FREE_END_OFFSET, (uint16_t)new_free_end);
-    return 0;
-}
-
-int btf_node_page_get_cell(const uint8_t page[BTF_PAGE_SIZE], uint16_t index,
+int btf_node_page_get_cell(const btf_node_page_t *node, uint16_t index,
                            const uint8_t **cell_out, uint16_t *cell_len_out) {
-    btf_node_page_t node;
-    if (page == NULL || cell_out == NULL || cell_len_out == NULL ||
-        btf_node_page_decode(page, UINT64_MAX, &node) < 0 || index >= node.cell_count) {
+    if (node == NULL || node->page == NULL || cell_out == NULL || cell_len_out == NULL ||
+        index >= node->cell_count) {
         return -1;
     }
 
-    const uint8_t *slot = page + BTF_NODE_SLOTS_OFFSET + (size_t)index * BTF_NODE_SLOT_SIZE;
+    const uint8_t *slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                          (size_t)index * BTF_NODE_SLOT_SIZE;
     uint16_t offset = read_u16(slot);
-    *cell_len_out = read_u16(slot + 2);
-    *cell_out = page + offset;
+    uint16_t cell_len = read_u16(slot + 2);
+    if (cell_len == 0 || offset < node->free_start ||
+        (size_t)offset + cell_len > BTF_PAGE_SIZE) {
+        return -1;
+    }
+    *cell_len_out = cell_len;
+    *cell_out = node->page + offset;
+    return 0;
+}
+
+int btf_node_page_compact(btf_node_page_t *node) {
+    if (node == NULL || node->page == NULL ||
+        (node->type != BTF_PAGE_LEAF && node->type != BTF_PAGE_INTERNAL)) {
+        return -1;
+    }
+
+    uint8_t compacted[BTF_PAGE_SIZE];
+    uint16_t offsets[(BTF_PAGE_SIZE - BTF_NODE_SLOTS_OFFSET) / BTF_NODE_SLOT_SIZE];
+    size_t destination = BTF_PAGE_SIZE;
+    for (uint16_t index = 0; index < node->cell_count; index++) {
+        const uint8_t *slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                              (size_t)index * BTF_NODE_SLOT_SIZE;
+        uint16_t source = read_u16(slot);
+        uint16_t length = read_u16(slot + 2);
+        if (length == 0 || source < node->free_start ||
+            (size_t)source + length > BTF_PAGE_SIZE || destination < length) {
+            return -1;
+        }
+        destination -= length;
+        offsets[index] = (uint16_t)destination;
+        memcpy(compacted + destination, node->page + source, length);
+    }
+
+    size_t slot_end = BTF_NODE_SLOTS_OFFSET +
+                      (size_t)node->cell_count * BTF_NODE_SLOT_SIZE;
+    if (destination < slot_end) return -1;
+    memcpy(node->page + destination, compacted + destination, BTF_PAGE_SIZE - destination);
+    for (uint16_t index = 0; index < node->cell_count; index++) {
+        uint8_t *slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                        (size_t)index * BTF_NODE_SLOT_SIZE;
+        write_u16(slot, offsets[index]);
+    }
+    node->free_start = (uint16_t)destination;
+    write_u16(node->page + BTF_NODE_FREE_START_OFFSET, node->free_start);
+    return 0;
+}
+
+static int node_live_cell_bytes(const btf_node_page_t *node, size_t *bytes_out) {
+    size_t bytes = 0;
+    for (uint16_t index = 0; index < node->cell_count; index++) {
+        const uint8_t *slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                              (size_t)index * BTF_NODE_SLOT_SIZE;
+        uint16_t offset = read_u16(slot);
+        uint16_t length = read_u16(slot + 2);
+        if (length == 0 || offset < node->free_start ||
+            (size_t)offset + length > BTF_PAGE_SIZE) {
+            return -1;
+        }
+        bytes += length;
+    }
+    *bytes_out = bytes;
+    return 0;
+}
+
+int btf_node_page_insert_at(btf_node_page_t *node, uint16_t index,
+                            const uint8_t *cell, uint16_t cell_len) {
+    if (node == NULL || node->page == NULL || cell == NULL || cell_len == 0 ||
+        index > node->cell_count || node->cell_count == UINT16_MAX ||
+        cell_len > BTF_PAGE_SIZE - BTF_NODE_HEADER_SIZE - BTF_NODE_SLOT_SIZE) {
+        return -1;
+    }
+
+    size_t live_bytes = 0;
+    if (node_live_cell_bytes(node, &live_bytes) < 0) return -1;
+    size_t slot_end = BTF_NODE_SLOTS_OFFSET +
+                      (size_t)node->cell_count * BTF_NODE_SLOT_SIZE;
+    size_t required = (size_t)cell_len + BTF_NODE_SLOT_SIZE;
+    if (BTF_PAGE_SIZE - slot_end - live_bytes < required) return -1;
+
+    uint8_t cell_copy[BTF_PAGE_SIZE];
+    memcpy(cell_copy, cell, cell_len);
+    if ((size_t)node->free_start - node->free_end < required &&
+        btf_node_page_compact(node) < 0) {
+        return -1;
+    }
+
+    size_t slot_position = BTF_NODE_SLOTS_OFFSET + (size_t)index * BTF_NODE_SLOT_SIZE;
+    size_t slots_to_move = (size_t)(node->cell_count - index) * BTF_NODE_SLOT_SIZE;
+    memmove(node->page + slot_position + BTF_NODE_SLOT_SIZE,
+            node->page + slot_position, slots_to_move);
+    uint16_t new_offset = (uint16_t)(node->free_start - cell_len);
+    memcpy(node->page + new_offset, cell_copy, cell_len);
+    write_u16(node->page + slot_position, new_offset);
+    write_u16(node->page + slot_position + 2, cell_len);
+    node->cell_count++;
+    node->free_start = new_offset;
+    node->free_end = (uint16_t)(node->free_end + BTF_NODE_SLOT_SIZE);
+    write_u16(node->page + BTF_NODE_COUNT_OFFSET, node->cell_count);
+    write_u16(node->page + BTF_NODE_FREE_START_OFFSET, node->free_start);
+    write_u16(node->page + BTF_NODE_FREE_END_OFFSET, node->free_end);
+    return 0;
+}
+
+int btf_node_page_replace(btf_node_page_t *node, uint16_t index,
+                          const uint8_t *cell, uint16_t cell_len) {
+    if (node == NULL || node->page == NULL || cell == NULL || cell_len == 0 ||
+        index >= node->cell_count || cell_len > BTF_PAGE_SIZE - BTF_NODE_HEADER_SIZE) {
+        return -1;
+    }
+
+    size_t live_bytes = 0;
+    if (node_live_cell_bytes(node, &live_bytes) < 0) return -1;
+    const uint8_t *old_slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                              (size_t)index * BTF_NODE_SLOT_SIZE;
+    uint16_t old_length = read_u16(old_slot + 2);
+    size_t slot_end = BTF_NODE_SLOTS_OFFSET +
+                      (size_t)node->cell_count * BTF_NODE_SLOT_SIZE;
+    size_t free_after_compaction = BTF_PAGE_SIZE - slot_end - live_bytes + old_length;
+    if (free_after_compaction < cell_len) return -1;
+
+    uint8_t cell_copy[BTF_PAGE_SIZE];
+    memcpy(cell_copy, cell, cell_len);
+    if ((size_t)node->free_start - node->free_end < cell_len &&
+        btf_node_page_compact(node) < 0) {
+        return -1;
+    }
+
+    uint16_t new_offset = (uint16_t)(node->free_start - cell_len);
+    memcpy(node->page + new_offset, cell_copy, cell_len);
+    uint8_t *slot = node->page + BTF_NODE_SLOTS_OFFSET +
+                    (size_t)index * BTF_NODE_SLOT_SIZE;
+    write_u16(slot, new_offset);
+    write_u16(slot + 2, cell_len);
+    node->free_start = new_offset;
+    write_u16(node->page + BTF_NODE_FREE_START_OFFSET, node->free_start);
     return 0;
 }
 

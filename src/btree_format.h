@@ -32,6 +32,7 @@ typedef struct {
 } btf_metadata_t;
 
 typedef struct {
+    uint8_t *page;
     btf_page_type_t type;
     uint64_t lsn;
     uint64_t link;
@@ -75,11 +76,14 @@ int btf_metadata_decode(const uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
 
 int btf_node_page_init(uint8_t page[BTF_PAGE_SIZE], btf_page_type_t type,
                        uint64_t link, uint64_t lsn);
-int btf_node_page_decode(const uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
+int btf_node_page_decode(uint8_t page[BTF_PAGE_SIZE], uint64_t page_count,
                          btf_node_page_t *node);
-int btf_node_page_append(uint8_t page[BTF_PAGE_SIZE], const uint8_t *cell,
-                         uint16_t cell_len);
-int btf_node_page_get_cell(const uint8_t page[BTF_PAGE_SIZE], uint16_t index,
+int btf_node_page_insert_at(btf_node_page_t *node, uint16_t index,
+                            const uint8_t *cell, uint16_t cell_len);
+int btf_node_page_replace(btf_node_page_t *node, uint16_t index,
+                          const uint8_t *cell, uint16_t cell_len);
+int btf_node_page_compact(btf_node_page_t *node);
+int btf_node_page_get_cell(const btf_node_page_t *node, uint16_t index,
                            const uint8_t **cell_out, uint16_t *cell_len_out);
 
 int btf_leaf_cell_encode(uint8_t *buffer, size_t capacity,

@@ -15,7 +15,7 @@ $(TARGET): $(OBJS)
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -c $< -o $@
 
-test: $(TARGET) test-format
+test: $(TARGET) test-format test-leaf
 	python3 -m unittest discover -s tests -v
 
 test-format:
@@ -23,8 +23,12 @@ test-format:
 	/tmp/wpse-btree-format-test
 
 test-btree:
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree.c src/btree.c src/pager.c -o /tmp/wpse-btree-test
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree.c src/btree.c src/pager.c src/btree_format.c -o /tmp/wpse-btree-test
 	/tmp/wpse-btree-test
+
+test-leaf:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree_leaf.c src/btree.c src/pager.c src/btree_format.c -o /tmp/wpse-btree-leaf-test
+	/tmp/wpse-btree-leaf-test
 
 sanitize:
 	$(MAKE) clean
@@ -34,4 +38,4 @@ sanitize:
 clean:
 	rm -f src/*.o $(TARGET)
 
-.PHONY: all clean test test-format test-btree sanitize
+.PHONY: all clean test test-format test-btree test-leaf sanitize

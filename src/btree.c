@@ -1,201 +1,241 @@
 #include "btree.h"
-#include "protocol.h"
+
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-btree_t* btree_open(pager_t *pager, uint64_t root_page_id){
-  if (pager == NULL) return NULL;
-  btree_t *tree = malloc(sizeof(btree_t));
-  if (tree == NULL) return NULL;
-  tree->pager = pager;
-  tree->root_page_id = root_page_id;
+#include "btree_format.h"
+#include "protocol.h"
 
-  if (pager->total_pages == 0 || pager->total_pages <= root_page_id){
-    uint8_t buffer[PAGE_SIZE];
-    memset(buffer, 0, PAGE_SIZE);
-
-    btree_leaf_t *root = (btree_leaf_t*)buffer;
-    root->type = NODE_LEAF;
-    root->num_keys = 0;
-    root->next_sibling = 0;
-
-    if (pager_write_page(pager, root_page_id, buffer) < 0 || pager_sync(pager) < 0){
-      free(tree);
-      return NULL;
-    }
-    printf("B-TREE: Initialized brand new root storage on Page %lu\n", root_page_id);
-  } else {
-    printf("B-TREE RECOVERY: Storage file detected with %lu pages. Loading root from Page %lu\n", pager->total_pages, root_page_id);
-  } 
-  return tree;
+static void report_incompatible_file(void) {
+    fprintf(stderr, "B-tree: refusing legacy, corrupt, or unsupported database format\n");
+    errno = EINVAL;
 }
 
-static int leaf_find_key_slot(btree_leaf_t *leaf, uint64_t key){
-  int low=0, high=leaf->num_keys - 1;
-  while (low<=high){
-    int mid = low + (high - low) / 2;
-    if (leaf->keys[mid] == key) return mid;
-    if (leaf->keys[mid] < key) low = mid + 1;
-    else high = mid - 1;
-  }
-  return low;
-}
-
-static int leaf_split_and_insert(btree_t *tree, uint64_t root_id, btree_leaf_t *left_leaf, uint64_t key, const uint8_t *value, uint32_t val_len){
-  uint8_t right_buffer[PAGE_SIZE];
-  memset(right_buffer, 0, PAGE_SIZE);
-  btree_leaf_t *right_leaf = (btree_leaf_t*)right_buffer;
-  right_leaf->type = NODE_LEAF;
-
-  int split_idx = left_leaf->num_keys / 2;
-  int move_count = left_leaf->num_keys - split_idx;
-
-  memcpy(right_leaf->keys, &left_leaf->keys[split_idx], move_count * sizeof(uint64_t));
-  memcpy(right_leaf->val_lens, &left_leaf->val_lens[split_idx], move_count * sizeof(uint32_t));
-  memcpy(right_leaf->values, &left_leaf->values[split_idx], move_count * 16);
-
-  left_leaf->num_keys = split_idx;
-  right_leaf->num_keys = move_count;
-
-  if (key >= right_leaf->keys[0]) {
-        int idx = leaf_find_key_slot(right_leaf, key);
-        memmove(&right_leaf->keys[idx + 1], &right_leaf->keys[idx], (right_leaf->num_keys - idx) * sizeof(uint64_t));
-        memmove(&right_leaf->val_lens[idx + 1], &right_leaf->val_lens[idx], (right_leaf->num_keys - idx) * sizeof(uint32_t));
-        memmove(&right_leaf->values[idx + 1], &right_leaf->values[idx], (right_leaf->num_keys - idx) * 16);
-        
-        right_leaf->keys[idx] = key;
-        right_leaf->val_lens[idx] = val_len > 16 ? 16 : val_len;
-        if (right_leaf->val_lens[idx] > 0) memcpy(right_leaf->values[idx], value, right_leaf->val_lens[idx]);
-        right_leaf->num_keys++;
-    } else {
-        int idx = leaf_find_key_slot(left_leaf, key);
-        memmove(&left_leaf->keys[idx + 1], &left_leaf->keys[idx], (left_leaf->num_keys - idx) * sizeof(uint64_t));
-        memmove(&left_leaf->val_lens[idx + 1], &left_leaf->val_lens[idx], (left_leaf->num_keys - idx) * sizeof(uint32_t));
-        memmove(&left_leaf->values[idx + 1], &left_leaf->values[idx], (left_leaf->num_keys - idx) * 16);
-        
-        left_leaf->keys[idx] = key;
-        left_leaf->val_lens[idx] = val_len > 16 ? 16 : val_len;
-        if (left_leaf->val_lens[idx] > 0) memcpy(left_leaf->values[idx], value, left_leaf->val_lens[idx]);
-        left_leaf->num_keys++;
-    }
-
-    uint64_t right_page_id = tree->pager->total_pages;
-    right_leaf->next_sibling = left_leaf->next_sibling;
-    left_leaf->next_sibling = right_page_id;
-
-    uint8_t internal_buffer[PAGE_SIZE];
-    memset(internal_buffer, 0, PAGE_SIZE);
-    btree_internal_t *new_root = (btree_internal_t*)internal_buffer;
-    new_root->type = NODE_INTERNAL;
-    new_root->num_keys = 1;
-    new_root->keys[0] = right_leaf->keys[0];
-    
-    uint64_t left_page_new_id = right_page_id + 1;
-    new_root->child_pointers[0] = left_page_new_id;
-    new_root->child_pointers[1] = right_page_id;
-
-    if (pager_write_page(tree->pager, left_page_new_id, left_leaf) < 0 ||
-        pager_write_page(tree->pager, right_page_id, right_leaf) < 0 ||
-        pager_write_page(tree->pager, root_id, internal_buffer) < 0 ||
-        pager_sync(tree->pager) < 0){
-      return -1;
+static int read_leaf_page(btree_t *tree, uint8_t page[BTF_PAGE_SIZE],
+                          btf_node_page_t *node) {
+    if (tree == NULL || tree->pager == NULL ||
+        pager_read_page(tree->pager, tree->root_page_id, page) < 0 ||
+        btf_node_page_decode(page, tree->pager->total_pages, node) < 0 ||
+        node->type != BTF_PAGE_LEAF) {
+        return -1;
     }
     return 0;
-
 }
 
-int btree_insert(btree_t *tree, uint64_t key, const uint8_t *value, uint32_t val_len) {
-  if (tree == NULL || (val_len > 0 && value == NULL) || val_len > MAX_VAL) return -1;
-    uint8_t buffer[PAGE_SIZE];
-    if (pager_read_page(tree->pager, tree->root_page_id, buffer) < 0) return -1;
+static int find_leaf_slot(const btf_node_page_t *node, uint64_t hash,
+                          const uint8_t *key, uint16_t key_len,
+                          uint64_t page_count,
+                          uint16_t *slot_out, bool *found_out) {
+    uint16_t low = 0;
+    uint16_t high = node->cell_count;
 
-    uint8_t *node_ptr = buffer;
-    if (*node_ptr == NODE_LEAF) {
-        btree_leaf_t *leaf = (btree_leaf_t*)buffer;
-        if (leaf->num_keys > MAX_KEYS_LEAF) return -1;
-        int idx = leaf_find_key_slot(leaf, key);
-
-        if (idx < leaf->num_keys && leaf->keys[idx] == key) {
-            leaf->val_lens[idx] = val_len > 16 ? 16 : val_len;
-            if (leaf->val_lens[idx] > 0) memcpy(leaf->values[idx], value, leaf->val_lens[idx]);
-            if (pager_write_page(tree->pager, tree->root_page_id, leaf) < 0 ||
-              pager_sync(tree->pager) < 0) return -1;
-            return 0;
+    while (low < high) {
+        uint16_t middle = (uint16_t)(low + (high - low) / 2U);
+        const uint8_t *encoded_cell = NULL;
+        uint16_t encoded_len = 0;
+        btf_leaf_cell_t cell;
+        if (btf_node_page_get_cell(node, middle, &encoded_cell, &encoded_len) < 0 ||
+            btf_leaf_cell_decode(encoded_cell, encoded_len, page_count, &cell) < 0) {
+            return -1;
         }
-
-        if (leaf->num_keys >= MAX_KEYS_LEAF) {
-            return leaf_split_and_insert(tree, tree->root_page_id, leaf, key, value, val_len);
-        }
-
-        memmove(&leaf->keys[idx + 1], &leaf->keys[idx], (leaf->num_keys - idx) * sizeof(uint64_t));
-        memmove(&leaf->val_lens[idx + 1], &leaf->val_lens[idx], (leaf->num_keys - idx) * sizeof(uint32_t));
-        memmove(&leaf->values[idx + 1], &leaf->values[idx], (leaf->num_keys - idx) * 16);
-
-        leaf->keys[idx] = key;
-        leaf->val_lens[idx] = val_len > 16 ? 16 : val_len;
-        if (leaf->val_lens[idx] > 0) memcpy(leaf->values[idx], value, leaf->val_lens[idx]);
-        leaf->num_keys++;
-
-        if (pager_write_page(tree->pager, tree->root_page_id, leaf) < 0 ||
-          pager_sync(tree->pager) < 0) return -1;
-        return 0;
-    } else {
-        if (*node_ptr != NODE_INTERNAL) return -1;
-        btree_internal_t *internal = (btree_internal_t*)buffer;
-        if (internal->num_keys > MAX_KEYS_INTERNAL) return -1;
-        uint64_t target_child = internal->child_pointers[0];
-        
-        uint8_t child_buf[PAGE_SIZE];
-        if (pager_read_page(tree->pager, target_child, child_buf) < 0) return -1;
-        if (child_buf[0] != NODE_LEAF) return -1;
-        btree_leaf_t *child_leaf = (btree_leaf_t*)child_buf;
-        if (child_leaf->num_keys > MAX_KEYS_LEAF) return -1;
-        
-        int idx = leaf_find_key_slot(child_leaf, key);
-        if (child_leaf->num_keys >= MAX_KEYS_LEAF) {
-             return leaf_split_and_insert(tree, target_child, child_leaf, key, value, val_len);
-        }
-        
-        memmove(&child_leaf->keys[idx + 1], &child_leaf->keys[idx], (child_leaf->num_keys - idx) * sizeof(uint64_t));
-        memmove(&child_leaf->val_lens[idx + 1], &child_leaf->val_lens[idx], (child_leaf->num_keys - idx) * sizeof(uint32_t));
-        memmove(&child_leaf->values[idx + 1], &child_leaf->values[idx], (child_leaf->num_keys - idx) * 16);
-        child_leaf->keys[idx] = key;
-        child_leaf->val_lens[idx] = val_len > 16 ? 16 : val_len;
-        if (child_leaf->val_lens[idx] > 0) memcpy(child_leaf->values[idx], value, child_leaf->val_lens[idx]);
-        child_leaf->num_keys++;
-        if (pager_write_page(tree->pager, target_child, child_leaf) < 0 ||
-          pager_sync(tree->pager) < 0) return -1;
-        return 0;
+        int comparison = btf_compare_keys(hash, key, key_len,
+                                           cell.hash, cell.key, cell.key_len);
+        if (comparison > 0) low = (uint16_t)(middle + 1U);
+        else high = middle;
     }
-    return -1;
+
+    *slot_out = low;
+    *found_out = false;
+    if (low < node->cell_count) {
+        const uint8_t *encoded_cell = NULL;
+        uint16_t encoded_len = 0;
+        btf_leaf_cell_t cell;
+        if (btf_node_page_get_cell(node, low, &encoded_cell, &encoded_len) < 0 ||
+            btf_leaf_cell_decode(encoded_cell, encoded_len, page_count, &cell) < 0) {
+            return -1;
+        }
+        *found_out = btf_compare_keys(hash, key, key_len,
+                                      cell.hash, cell.key, cell.key_len) == 0;
+    }
+    return 0;
 }
 
-bool btree_get(btree_t *tree, uint64_t key, uint8_t *val_out, uint32_t *len_out){
-  if (tree == NULL || val_out == NULL || len_out == NULL) return false;
-  uint8_t buffer[PAGE_SIZE];
-  if (pager_read_page(tree->pager, tree->root_page_id, buffer) < 0) return false;
+static int decode_leaf_cell(const btree_t *tree, const btf_node_page_t *node,
+                            uint16_t slot, btf_leaf_cell_t *cell) {
+    const uint8_t *encoded_cell = NULL;
+    uint16_t encoded_len = 0;
+    if (btf_node_page_get_cell(node, slot, &encoded_cell, &encoded_len) < 0 ||
+        btf_leaf_cell_decode(encoded_cell, encoded_len, tree->pager->total_pages, cell) < 0 ||
+        cell->value_storage != BTF_VALUE_INLINE || cell->value_len > MAX_VAL) {
+        return -1;
+    }
+    return 0;
+}
 
-  uint8_t *type = buffer;
-  btree_leaf_t *leaf = (btree_leaf_t*)buffer;
+btree_t *btree_open(pager_t *pager) {
+    if (pager == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
 
-  if (*type == NODE_INTERNAL){
-    btree_internal_t *internal = (btree_internal_t*)buffer;
-    if (internal->num_keys > MAX_KEYS_INTERNAL) return false;
-    if (pager_read_page(tree->pager, internal->child_pointers[0], buffer)<0) return false;
-    if (buffer[0] != NODE_LEAF) return false;
-    leaf = (btree_leaf_t*)buffer;
-  } else if (*type != NODE_LEAF) {
-    return false;
-  }
+    btree_t *tree = malloc(sizeof(*tree));
+    if (tree == NULL) return NULL;
+    tree->pager = pager;
 
-  if (leaf->num_keys > MAX_KEYS_LEAF) return false;
-  int idx = leaf_find_key_slot(leaf, key);
-  if (idx < leaf->num_keys && leaf->keys[idx] == key){
-    if (leaf->val_lens[idx] > MAX_VAL) return false;
-    *len_out = leaf->val_lens[idx];
-    memcpy(val_out, leaf->values[idx], *len_out);
+    if (pager->total_pages == 0) {
+        tree->root_page_id = 1;
+        uint8_t root_page[BTF_PAGE_SIZE];
+        uint8_t metadata_page[BTF_PAGE_SIZE];
+        btf_metadata_t metadata = {.root_page_id = tree->root_page_id, .free_list_head = 0};
+        if (btf_node_page_init(root_page, BTF_PAGE_LEAF, 0, 0) < 0 ||
+            btf_metadata_encode(metadata_page, &metadata, 0) < 0 ||
+            pager_write_page(pager, tree->root_page_id, root_page) < 0 ||
+            pager_write_page(pager, 0, metadata_page) < 0 || pager_sync(pager) < 0) {
+            free(tree);
+            return NULL;
+        }
+        return tree;
+    }
+
+    uint8_t metadata_page[BTF_PAGE_SIZE];
+    btf_metadata_t metadata;
+    if (pager->total_pages < 2 || pager_read_page(pager, 0, metadata_page) < 0 ||
+        btf_metadata_decode(metadata_page, pager->total_pages, &metadata, NULL) < 0) {
+        report_incompatible_file();
+        free(tree);
+        return NULL;
+    }
+
+    tree->root_page_id = metadata.root_page_id;
+    uint8_t root_page[BTF_PAGE_SIZE];
+    btf_node_page_t root_node;
+    if (read_leaf_page(tree, root_page, &root_node) < 0) {
+        report_incompatible_file();
+        free(tree);
+        return NULL;
+    }
+
+    for (uint16_t index = 0; index < root_node.cell_count; index++) {
+        btf_leaf_cell_t cell;
+        if (decode_leaf_cell(tree, &root_node, index, &cell) < 0 ||
+            cell.value_storage != BTF_VALUE_INLINE) {
+            report_incompatible_file();
+            free(tree);
+            return NULL;
+        }
+        if (index > 0) {
+            btf_leaf_cell_t previous;
+            if (decode_leaf_cell(tree, &root_node, (uint16_t)(index - 1U), &previous) < 0 ||
+                btf_compare_keys(previous.hash, previous.key, previous.key_len,
+                                 cell.hash, cell.key, cell.key_len) >= 0) {
+                report_incompatible_file();
+                free(tree);
+                return NULL;
+            }
+        }
+    }
+    return tree;
+}
+
+int btree_insert(btree_t *tree, uint64_t hash, const uint8_t *key,
+                 uint16_t key_len, const uint8_t *value, uint32_t val_len) {
+    if (tree == NULL || key == NULL || key_len == 0 || key_len > BTF_MAX_KEY ||
+        val_len > MAX_VAL || (val_len > 0 && value == NULL)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint8_t page[BTF_PAGE_SIZE];
+    btf_node_page_t node;
+    if (read_leaf_page(tree, page, &node) < 0) return -1;
+
+    uint16_t slot = 0;
+    bool found = false;
+    if (find_leaf_slot(&node, hash, key, key_len, tree->pager->total_pages,
+                       &slot, &found) < 0) return -1;
+
+    uint8_t encoded_cell[BTF_LEAF_CELL_HEADER_SIZE + BTF_MAX_KEY + MAX_VAL];
+    size_t encoded_len = 0;
+    btf_leaf_cell_t cell = {
+        .hash = hash,
+        .key_len = key_len,
+        .key = key,
+        .value_len = val_len,
+        .value_storage = BTF_VALUE_INLINE,
+        .overflow_page_id = 0,
+        .inline_value = value
+    };
+    if (btf_leaf_cell_encode(encoded_cell, sizeof(encoded_cell), &cell, &encoded_len) < 0 ||
+        encoded_len > UINT16_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    int mutation_result;
+    if (found) {
+        mutation_result = btf_node_page_replace(&node, slot, encoded_cell,
+                                                (uint16_t)encoded_len);
+    } else {
+        mutation_result = btf_node_page_insert_at(&node, slot, encoded_cell,
+                                                  (uint16_t)encoded_len);
+    }
+    if (mutation_result < 0) {
+        errno = ENOSPC;
+        return -1;
+    }
+
+    if (pager_write_page(tree->pager, tree->root_page_id, page) < 0 ||
+        pager_sync(tree->pager) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+bool btree_get(btree_t *tree, uint64_t hash, const uint8_t *key,
+               uint16_t key_len, uint8_t *val_out, uint32_t *len_out) {
+    if (tree == NULL || key == NULL || key_len == 0 || key_len > BTF_MAX_KEY ||
+        val_out == NULL || len_out == NULL) {
+        return false;
+    }
+
+    uint8_t page[BTF_PAGE_SIZE];
+    btf_node_page_t node;
+    if (read_leaf_page(tree, page, &node) < 0) return false;
+
+    uint16_t slot = 0;
+    bool found = false;
+    if (find_leaf_slot(&node, hash, key, key_len, tree->pager->total_pages,
+                       &slot, &found) < 0 || !found) {
+        return false;
+    }
+
+    btf_leaf_cell_t cell;
+    if (decode_leaf_cell(tree, &node, slot, &cell) < 0) return false;
+    *len_out = cell.value_len;
+    if (cell.value_len > 0) memcpy(val_out, cell.inline_value, cell.value_len);
     return true;
-  }
-  return false;
+}
+
+bool btree_check(btree_t *tree) {
+    if (tree == NULL) return false;
+    uint8_t page[BTF_PAGE_SIZE];
+    btf_node_page_t node;
+    if (read_leaf_page(tree, page, &node) < 0) return false;
+
+    btf_leaf_cell_t previous;
+    for (uint16_t index = 0; index < node.cell_count; index++) {
+        btf_leaf_cell_t current;
+        if (decode_leaf_cell(tree, &node, index, &current) < 0 ||
+            current.value_storage != BTF_VALUE_INLINE) {
+            return false;
+        }
+        if (index > 0 && btf_compare_keys(previous.hash, previous.key, previous.key_len,
+                                           current.hash, current.key, current.key_len) >= 0) {
+            return false;
+        }
+        previous = current;
+    }
+    return true;
 }
