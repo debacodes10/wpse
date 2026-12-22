@@ -49,7 +49,7 @@ Binary protocol parser
 | Server orchestration | `src/main.c` | Runs the event loop, accepts clients, parses requests, coordinates cache and disk access, and sends responses. |
 | Cache | `src/cache.c`, `src/cache.h` | Provides an in-memory chained hash table for fast key lookups. |
 | Pager | `src/pager.c`, `src/pager.h` | Reads and writes fixed-size 4 KB pages with `pread`, `pwrite`, and `fsync`. |
-| B-tree storage | `src/btree.c`, `src/btree.h` | Maintains a page-backed sorted leaf layout with basic split behavior and lookup support. |
+| B-tree storage | `src/btree.c`, `src/btree.h`, `src/btree_format.c`, `src/btree_format.h` | Maintains a versioned, multi-level page-backed B-tree with byte-based splits and original-key comparisons. |
 | Test client | `test_client.py` | Sends binary `SET` and `GET` requests to the server for local smoke testing. |
 
 ## Binary Wire Protocol
@@ -118,6 +118,10 @@ make test
 make sanitize
 ```
 
+`make test-btree` runs the 10k-key split and restart harness. At this checkpoint
+it completes those checks, then reports its expected stop at a 4 KiB value
+because overflow values are not implemented yet.
+
 ## Run
 
 Start the server:
@@ -150,41 +154,37 @@ Expected client behavior:
 This is a systems prototype, not a production database. The most important limitations are:
 
 - `DEL` is defined in the protocol but not implemented in the server.
-- Persistent values are capped at 16 bytes in the B-tree page format.
-- Disk lookups use hashed keys, so hash collisions are not resolved by comparing original keys on disk.
-- Internal-node traversal is incomplete after B-tree splits; routing currently targets the first child in several paths.
+- Values are still limited to `MAX_VAL` (16 bytes); overflow pages are not yet used by tree operations.
+- A crash during a multi-page split can leave the tree inconsistent because there is no WAL yet.
 - Per-client input and output buffers are capped at 64 KiB; a client that cannot drain responses is backpressured and may be disconnected if the peer closes.
 - There is no authentication, encryption, replication, crash-recovery log, or concurrency control.
 - The build is Linux-specific because it uses `epoll`.
 
-## B-tree Format Migration
+## B-tree Format
 
-The B-tree format codec is being introduced separately from tree operations.
-Its 4 KB pages use a common header containing a format version, a reserved
-checksum field, and an LSN. Metadata stores the root page ID and free-list
-head. Node pages use a slot directory with explicitly encoded, big-endian
-fields; cells are packed from the end of the page. Leaf records retain both
-the hash and original key bytes. Values up to 256 bytes fit inline; larger
-values reference overflow pages. The format decoder rejects unsupported
-versions and out-of-range page references.
+The B-tree uses 4 KB versioned pages with explicit big-endian fields. Metadata
+stores the root page ID and a reserved free-list head. Leaf and internal nodes
+use slotted pages with cells packed from the end. Keys are ordered by
+`(hash, original key bytes)`; internal separators route equality to the right.
+Leaf splits copy the first right-side key upward, while internal splits promote
+and remove a byte-balanced median. Descent, split propagation, and invariant
+checking support multiple levels. Legacy or unknown database files are
+rejected without modification. Checksum and LSN fields are reserved, but
+checksums and WAL recovery are not active.
 
-The server now uses the versioned format for metadata and root-leaf operations.
-Legacy files are refused without modification. This checkpoint supports a
-single leaf only: `MAX_VAL` remains 16 bytes, and neither splits nor overflow
-chains are active yet. During the later multi-page split implementation, a
-crash between page writes can leave the tree inconsistent; that risk remains
-until a WAL is implemented.
+Leaf values up to 16 bytes are inline. The page format can describe inline
+values through 256 bytes and overflow references, but the B-tree currently
+rejects values above `MAX_VAL` and does not allocate overflow pages. A crash
+during a multi-page split can leave the tree inconsistent until a WAL exists.
 
 ## Roadmap
 
 High-impact next steps:
 
-1. Store full values using overflow pages or variable-length record pages.
-2. Persist original keys alongside hashed keys to resolve collisions.
-3. Complete B-tree internal-node insertion, child routing, and multi-level splits.
-4. Implement `DEL` with tombstones or page compaction.
-5. Add restart and crash-recovery integration tests.
-6. Add a Linux CI workflow for build and smoke-test coverage.
+1. Add overflow pages for values larger than `MAX_VAL`.
+2. Add a WAL and crash-recovery integration tests.
+3. Implement `DEL` with tombstones or page compaction.
+4. Add a Linux CI workflow for build and smoke-test coverage.
 
 ## Repository Layout
 
@@ -197,6 +197,8 @@ High-impact next steps:
 └── src
     ├── btree.c
     ├── btree.h
+    ├── btree_format.c
+    ├── btree_format.h
     ├── cache.c
     ├── cache.h
     ├── main.c

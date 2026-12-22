@@ -146,14 +146,15 @@ static response_status_t execute_request(cache_t *cache, btree_t *tree,
             return RESPONSE_OK;
         }
 
-        if (btree_get(tree, btree_key, key_bytes, header->key_len,
-                      value_out, value_len_out)) {
+        btree_result_t get_result = btree_get(tree, btree_key, key_bytes, header->key_len,
+                                              value_out, value_len_out);
+        if (get_result == BTREE_FOUND) {
             if (cacheable && cache_set(cache, key, value_out, *value_len_out) < 0) {
                 return RESPONSE_ERROR;
             }
             return RESPONSE_OK;
         }
-        return RESPONSE_NOT_FOUND;
+        return get_result == BTREE_NOT_FOUND ? RESPONSE_NOT_FOUND : RESPONSE_ERROR;
     }
 
     return RESPONSE_ERROR;

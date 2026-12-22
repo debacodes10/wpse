@@ -1,4 +1,3 @@
-#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +20,7 @@ static void check_value(btree_t *tree, uint64_t hash, const uint8_t *key,
                         uint32_t expected_len) {
     uint8_t actual[MAX_VAL];
     uint32_t actual_len = 0;
-    CHECK(btree_get(tree, hash, key, key_len, actual, &actual_len));
+    CHECK(btree_get(tree, hash, key, key_len, actual, &actual_len) == BTREE_FOUND);
     CHECK(actual_len == expected_len);
     CHECK(memcmp(actual, expected, expected_len) == 0);
 }
@@ -116,38 +115,6 @@ int main(void) {
                 grown, sizeof(grown) - 1);
     CHECK(btree_check(tree));
 
-    uint32_t inserted = 0;
-    uint32_t failed_index = 0;
-    bool full = false;
-    uint8_t page_before[PAGE_SIZE];
-    uint8_t page_after[PAGE_SIZE];
-    for (uint32_t index = 0; index < 1000; index++) {
-        char key[24];
-        int key_len = snprintf(key, sizeof(key), "fill-%04" PRIu32, index);
-        CHECK(key_len > 0 && (size_t)key_len < sizeof(key));
-        uint8_t value = (uint8_t)index;
-        CHECK(pager_read_page(pager, tree->root_page_id, page_before) == 0);
-        if (btree_insert(tree, UINT64_C(0x100000000) + index,
-                         (const uint8_t *)key, (uint16_t)key_len, &value, 1) < 0) {
-            failed_index = index;
-            full = true;
-            CHECK(pager_read_page(pager, tree->root_page_id, page_after) == 0);
-            CHECK(memcmp(page_before, page_after, sizeof(page_before)) == 0);
-            break;
-        }
-        inserted++;
-    }
-    CHECK(full && inserted > 0 && failed_index == inserted);
-
-    CHECK(pager_read_page(pager, tree->root_page_id, page_before) == 0);
-    static const uint8_t rejected_key[] = "must-not-be-partially-inserted";
-    static const uint8_t rejected_value[] = "v";
-    CHECK(btree_insert(tree, UINT64_C(0xFFFFFFFFFFFFFFF0), rejected_key,
-                       sizeof(rejected_key) - 1, rejected_value,
-                       sizeof(rejected_value) - 1) < 0);
-    CHECK(pager_read_page(pager, tree->root_page_id, page_after) == 0);
-    CHECK(memcmp(page_before, page_after, sizeof(page_before)) == 0);
-
     free(tree);
     CHECK(pager_close(pager) == 0);
     pager = pager_open(path);
@@ -159,6 +126,19 @@ int main(void) {
     check_value(tree, collision_hash, key_b, sizeof(key_b) - 1,
                 grown, sizeof(grown) - 1);
     CHECK(btree_check(tree));
+    static const uint8_t absent_key[] = "absent";
+    uint8_t absent_value[MAX_VAL];
+    uint32_t absent_len = 0;
+    CHECK(btree_get(tree, collision_hash, absent_key, sizeof(absent_key) - 1,
+                    absent_value, &absent_len) == BTREE_NOT_FOUND);
+
+    uint8_t corrupt_page[PAGE_SIZE];
+    CHECK(pager_read_page(pager, tree->root_page_id, corrupt_page) == 0);
+    corrupt_page[0] ^= 0xFF;
+    CHECK(pager_write_page(pager, tree->root_page_id, corrupt_page) == 0);
+    CHECK(pager_sync(pager) == 0);
+    CHECK(btree_get(tree, collision_hash, key_a, sizeof(key_a) - 1,
+                    absent_value, &absent_len) == BTREE_ERROR);
 
     free(tree);
     CHECK(pager_close(pager) == 0);

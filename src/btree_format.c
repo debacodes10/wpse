@@ -323,9 +323,32 @@ int btf_node_page_replace(btf_node_page_t *node, uint16_t index,
 
     uint8_t cell_copy[BTF_PAGE_SIZE];
     memcpy(cell_copy, cell, cell_len);
-    if ((size_t)node->free_start - node->free_end < cell_len &&
-        btf_node_page_compact(node) < 0) {
-        return -1;
+    if ((size_t)node->free_start - node->free_end < cell_len) {
+        uint8_t rebuilt_page[BTF_PAGE_SIZE];
+        btf_node_page_t rebuilt_node;
+        if (btf_node_page_init(rebuilt_page, node->type, node->link, node->lsn) < 0 ||
+            btf_node_page_decode(rebuilt_page, UINT64_MAX, &rebuilt_node) < 0) {
+            return -1;
+        }
+        for (uint16_t cell_index = 0; cell_index < node->cell_count; cell_index++) {
+            const uint8_t *source_cell = NULL;
+            uint16_t source_len = 0;
+            if (cell_index == index) {
+                source_cell = cell_copy;
+                source_len = cell_len;
+            } else if (btf_node_page_get_cell(node, cell_index,
+                                              &source_cell, &source_len) < 0) {
+                return -1;
+            }
+            if (btf_node_page_insert_at(&rebuilt_node, rebuilt_node.cell_count,
+                                        source_cell, source_len) < 0) {
+                return -1;
+            }
+        }
+        memcpy(node->page, rebuilt_page, BTF_PAGE_SIZE);
+        rebuilt_node.page = node->page;
+        *node = rebuilt_node;
+        return 0;
     }
 
     uint16_t new_offset = (uint16_t)(node->free_start - cell_len);

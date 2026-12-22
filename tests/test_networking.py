@@ -168,6 +168,27 @@ class NetworkingIntegrationTests(unittest.TestCase):
             finally:
                 self.stop_server(server)
 
+    def test_corrupt_tree_page_returns_internal_error(self):
+        with tempfile.TemporaryDirectory() as db_dir:
+            server = self.start_server(db_dir)
+            try:
+                self.send_set(b"present", b"value")
+                database_path = Path(db_dir) / "engine.db"
+                with database_path.open("r+b") as database:
+                    database.seek(4096)
+                    original = database.read(1)
+                    database.seek(4096)
+                    database.write(bytes((original[0] ^ 0xFF,)))
+                    database.flush()
+
+                with socket.create_connection(("127.0.0.1", PORT), timeout=2) as client:
+                    client.settimeout(3)
+                    client.sendall(request(0x01, b"not-cached"))
+                    self.assertEqual(recv_response(client), (2, b""))
+                self.assertIsNone(server.poll())
+            finally:
+                self.stop_server(server)
+
 
 if __name__ == "__main__":
     unittest.main()
