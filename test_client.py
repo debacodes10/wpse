@@ -6,6 +6,8 @@ MAGIC_BYTE = 0x32
 OP_GET = 0x01
 OP_SET = 0x02
 OP_DEL = 0x03
+MAX_KEY = 1024
+MAX_VAL = 4096
 
 
 def recv_exact(sock, length):
@@ -29,6 +31,8 @@ def send_packet(ip, port, opcode, key, value=""):
     
     key_len = len(key_bytes)
     val_len = len(val_bytes)
+    if key_len == 0 or key_len > MAX_KEY or val_len > MAX_VAL:
+        raise ValueError(f"request exceeds protocol bounds: key={key_len}, value={val_len}")
     
     # Pack the header: 
     # ! = Network byte order (Big-Endian)

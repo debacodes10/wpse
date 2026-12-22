@@ -67,8 +67,7 @@ int main(void) {
             CHECK(pager_close(pager) == 0);
             CHECK(unlink(database_path) == 0);
             CHECK(rmdir(directory) == 0);
-            fprintf(stderr, "10k harness halted at insert index %" PRIu32
-                            ": leaf capacity reached before split support\n", index);
+            fprintf(stderr, "10k harness insert failed at index %" PRIu32 "\n", index);
             return EXIT_FAILURE;
         }
     }
@@ -157,14 +156,23 @@ int main(void) {
     uint64_t maximum_key_hash = test_hash(maximum_key, sizeof(maximum_key));
     if (btree_insert(tree, maximum_key_hash, maximum_key, sizeof(maximum_key),
                      large_value, sizeof(large_value)) < 0) {
-        fprintf(stderr, "10k split/restart checks passed; stopped at 4096-byte value "
-                        "(MAX_VAL=%u; overflow support is not implemented)\n", MAX_VAL);
         free(tree);
         CHECK(pager_close(pager) == 0);
         CHECK(unlink(database_path) == 0);
         CHECK(rmdir(directory) == 0);
-        return EXIT_FAILURE;
+        fail_at("4096-byte value insert", __LINE__);
     }
+    check_value(tree, maximum_key_hash, maximum_key, sizeof(maximum_key),
+                large_value, sizeof(large_value));
+
+    free(tree);
+    CHECK(pager_close(pager) == 0);
+    pager = pager_open(database_path);
+    CHECK(pager != NULL);
+    tree = btree_open(pager);
+    CHECK(tree != NULL && btree_check(tree));
+    check_value(tree, maximum_key_hash, maximum_key, sizeof(maximum_key),
+                large_value, sizeof(large_value));
 
     free(tree);
     CHECK(pager_close(pager) == 0);

@@ -12,7 +12,8 @@
 #define BTREE_MAX_DEPTH 64U
 #define BTREE_MAX_CELLS (((BTF_PAGE_SIZE - BTF_NODE_HEADER_SIZE) / BTF_NODE_SLOT_SIZE) + 1U)
 #define BTREE_CELL_BLOB_CAP (2U * BTF_PAGE_SIZE)
-#define BTREE_MAX_STAGED_PAGES (2U * BTREE_MAX_DEPTH + 3U)
+#define BTREE_MAX_STAGED_PAGES (2U * BTREE_MAX_DEPTH + BTREE_MAX_OVERFLOW_PAGES + 3U)
+#define BTREE_MAX_OVERFLOW_PAGES ((MAX_VAL + BTF_OVERFLOW_PAYLOAD_MAX - 1U) / BTF_OVERFLOW_PAYLOAD_MAX)
 
 typedef struct {
     uint64_t page_id;
@@ -55,6 +56,12 @@ typedef struct {
     key_bound_t previous_leaf_max;
 } check_context_t;
 
+static int validate_overflow_chain(btree_t *tree, const btf_leaf_cell_t *cell,
+                                   uint8_t *visited_pages, uint8_t *value_out);
+static int txn_allocate_page(write_txn_t *transaction, uint64_t *page_id_out);
+static int txn_stage_page(write_txn_t *transaction, uint64_t page_id,
+                          const uint8_t page[BTF_PAGE_SIZE]);
+
 static void report_incompatible_file(void) {
     fprintf(stderr, "B-tree: refusing legacy, corrupt, or unsupported database format\n");
     errno = EINVAL;
@@ -77,9 +84,105 @@ static int decode_leaf_cell(const btree_t *tree, const btf_node_page_t *node,
     uint16_t encoded_len = 0;
     if (btf_node_page_get_cell(node, slot, &encoded_cell, &encoded_len) < 0 ||
         btf_leaf_cell_decode(encoded_cell, encoded_len, tree->pager->total_pages, cell) < 0 ||
-        cell->value_storage != BTF_VALUE_INLINE || cell->value_len > MAX_VAL) {
+        cell->value_len > MAX_VAL ||
+        (cell->value_storage != BTF_VALUE_INLINE &&
+         cell->value_storage != BTF_VALUE_OVERFLOW)) {
         return -1;
     }
+    return 0;
+}
+
+static int validate_overflow_chain(btree_t *tree, const btf_leaf_cell_t *cell,
+                                   uint8_t *visited_pages, uint8_t *value_out) {
+    if (tree == NULL || cell == NULL || cell->value_len > MAX_VAL) return -1;
+    if (cell->value_storage == BTF_VALUE_INLINE) {
+        if (cell->value_len > BTF_INLINE_VALUE_MAX || cell->overflow_page_id != 0) return -1;
+        if (value_out != NULL && cell->value_len > 0) {
+            memcpy(value_out, cell->inline_value, cell->value_len);
+        }
+        return 0;
+    }
+    if (cell->value_storage != BTF_VALUE_OVERFLOW ||
+        cell->value_len <= BTF_INLINE_VALUE_MAX || cell->overflow_page_id == 0) {
+        return -1;
+    }
+
+    uint32_t expected_page_count = (cell->value_len + BTF_OVERFLOW_PAYLOAD_MAX - 1U) /
+                                   BTF_OVERFLOW_PAYLOAD_MAX;
+    if (expected_page_count == 0 || expected_page_count > BTREE_MAX_OVERFLOW_PAGES) return -1;
+    uint64_t chain_pages[BTREE_MAX_OVERFLOW_PAGES];
+    uint64_t page_id = cell->overflow_page_id;
+    uint32_t bytes_copied = 0;
+
+    for (uint32_t index = 0; index < expected_page_count; index++) {
+        if (!btf_page_id_valid(page_id, tree->pager->total_pages)) return -1;
+        for (uint32_t prior = 0; prior < index; prior++) {
+            if (chain_pages[prior] == page_id) return -1;
+        }
+        if (visited_pages != NULL && visited_pages[page_id] != 0) return -1;
+        chain_pages[index] = page_id;
+
+        uint8_t page[BTF_PAGE_SIZE];
+        btf_overflow_page_t overflow;
+        if (pager_read_page(tree->pager, page_id, page) < 0 ||
+            btf_overflow_page_decode(page, tree->pager->total_pages,
+                                     &overflow, NULL) < 0) {
+            return -1;
+        }
+        uint32_t remaining = cell->value_len - bytes_copied;
+        uint16_t expected_chunk = (uint16_t)(remaining > BTF_OVERFLOW_PAYLOAD_MAX ?
+                                             BTF_OVERFLOW_PAYLOAD_MAX : remaining);
+        if (overflow.payload_len != expected_chunk ||
+            (index + 1U < expected_page_count && overflow.next_page_id == 0) ||
+            (index + 1U == expected_page_count && overflow.next_page_id != 0)) {
+            return -1;
+        }
+        if (value_out != NULL) {
+            memcpy(value_out + bytes_copied, overflow.payload, overflow.payload_len);
+        }
+        bytes_copied += overflow.payload_len;
+        page_id = overflow.next_page_id;
+    }
+    if (bytes_copied != cell->value_len || page_id != 0) return -1;
+    if (visited_pages != NULL) {
+        for (uint32_t index = 0; index < expected_page_count; index++) {
+            visited_pages[chain_pages[index]] = 1;
+        }
+    }
+    return 0;
+}
+
+static int stage_overflow_chain(write_txn_t *transaction, const uint8_t *value,
+                                uint32_t value_len, uint64_t *first_page_id_out) {
+    if (transaction == NULL || value == NULL || value_len <= BTF_INLINE_VALUE_MAX ||
+        value_len > MAX_VAL || first_page_id_out == NULL) {
+        return -1;
+    }
+
+    uint32_t page_count = (value_len + BTF_OVERFLOW_PAYLOAD_MAX - 1U) /
+                          BTF_OVERFLOW_PAYLOAD_MAX;
+    if (page_count == 0 || page_count > BTREE_MAX_OVERFLOW_PAGES) return -1;
+    uint64_t page_ids[BTREE_MAX_OVERFLOW_PAGES];
+    for (uint32_t index = 0; index < page_count; index++) {
+        if (txn_allocate_page(transaction, &page_ids[index]) < 0) return -1;
+    }
+
+    uint32_t offset = 0;
+    for (uint32_t index = 0; index < page_count; index++) {
+        uint32_t remaining = value_len - offset;
+        uint16_t chunk_len = (uint16_t)(remaining > BTF_OVERFLOW_PAYLOAD_MAX ?
+                                        BTF_OVERFLOW_PAYLOAD_MAX : remaining);
+        uint64_t next_page_id = index + 1U < page_count ? page_ids[index + 1U] : 0;
+        uint8_t page[BTF_PAGE_SIZE];
+        if (btf_overflow_page_encode(page, next_page_id, value + offset,
+                                     chunk_len, 0) < 0 ||
+            txn_stage_page(transaction, page_ids[index], page) < 0) {
+            return -1;
+        }
+        offset += chunk_len;
+    }
+    if (offset != value_len) return -1;
+    *first_page_id_out = page_ids[0];
     return 0;
 }
 
@@ -479,7 +582,7 @@ static int split_leaf(write_txn_t *transaction, uint64_t leaf_page_id,
     btf_leaf_cell_t separator;
     if (btf_leaf_cell_decode(blob + cells[split_index].offset,
                              cells[split_index].length,
-                             transaction->tree->pager->total_pages, &separator) < 0) {
+                             transaction->next_page_id, &separator) < 0) {
         return -1;
     }
     btf_internal_cell_t promoted = {
@@ -724,6 +827,14 @@ static int check_node(btree_t *tree, uint64_t page_id, unsigned int depth,
             memcpy(maximum.key, last.key, last.key_len);
         }
 
+        for (uint16_t index = 0; index < node.cell_count; index++) {
+            btf_leaf_cell_t cell;
+            if (decode_leaf_cell(tree, &node, index, &cell) < 0 ||
+                validate_overflow_chain(tree, &cell, context->visited, NULL) < 0) {
+                return -1;
+            }
+        }
+
         if (context->has_previous_leaf) {
             if (context->previous_leaf_next_id != page_id || !minimum.valid ||
                 btf_compare_keys(context->previous_leaf_max.hash,
@@ -861,14 +972,25 @@ int btree_insert(btree_t *tree, uint64_t hash, const uint8_t *key,
 
     uint8_t encoded_cell[BTF_LEAF_CELL_HEADER_SIZE + BTF_MAX_KEY + MAX_VAL];
     size_t encoded_len = 0;
+    uint64_t overflow_page_id = 0;
+    btf_value_storage_t storage = BTF_VALUE_INLINE;
+    const uint8_t *inline_value = value;
+    if (val_len > BTF_INLINE_VALUE_MAX) {
+        if (stage_overflow_chain(&transaction, value, val_len, &overflow_page_id) < 0) {
+            errno = ENOSPC;
+            goto done;
+        }
+        storage = BTF_VALUE_OVERFLOW;
+        inline_value = NULL;
+    }
     btf_leaf_cell_t cell = {
         .hash = hash,
         .key_len = key_len,
         .key = key,
         .value_len = val_len,
-        .value_storage = BTF_VALUE_INLINE,
-        .overflow_page_id = 0,
-        .inline_value = value
+        .value_storage = storage,
+        .overflow_page_id = overflow_page_id,
+        .inline_value = inline_value
     };
     if (btf_leaf_cell_encode(encoded_cell, sizeof(encoded_cell), &cell, &encoded_len) < 0 ||
         encoded_len > UINT16_MAX) {
@@ -916,8 +1038,8 @@ btree_result_t btree_get(btree_t *tree, uint64_t hash, const uint8_t *key,
 
     btf_leaf_cell_t cell;
     if (decode_leaf_cell(tree, &leaf_node, slot, &cell) < 0) return BTREE_ERROR;
+    if (validate_overflow_chain(tree, &cell, NULL, val_out) < 0) return BTREE_ERROR;
     *len_out = cell.value_len;
-    if (cell.value_len > 0) memcpy(val_out, cell.inline_value, cell.value_len);
     return BTREE_FOUND;
 }
 

@@ -65,9 +65,9 @@ Each request starts with an 8-byte packed header followed by the key bytes and o
 | Payload | Variable | Key bytes followed by value bytes. `GET` requests send only a key. |
 
 The current implementation accepts keys up to `MAX_KEY` (1024 bytes) and
-values up to `MAX_VAL` (16 bytes). The value limit matches the current fixed
-leaf record format; requests beyond either bound or with invalid opcode/length
-combinations are rejected before payload allocation.
+values up to `MAX_VAL` (4096 bytes). Values up to 256 bytes are stored inline;
+larger values use a validated overflow page chain. Requests beyond either bound
+or with invalid opcode/length combinations are rejected before payload allocation.
 
 Example Python packing format:
 
@@ -118,9 +118,7 @@ make test
 make sanitize
 ```
 
-`make test-btree` runs the 10k-key split and restart harness. At this checkpoint
-it completes those checks, then reports its expected stop at a 4 KiB value
-because overflow values are not implemented yet.
+`make test-btree` runs the 10k-key split, restart, and 4 KiB value harness.
 
 ## Run
 
@@ -145,7 +143,7 @@ Expected client behavior:
 
 - Keys are hashed to 64-bit integers before being written to the B-tree layer.
 - The in-memory cache stores full key strings and full value buffers.
-- The current B-tree page format supports values up to 16 bytes; larger values are rejected.
+- Values up to 256 bytes are inline; larger values use overflow pages up to `MAX_VAL`.
 - The pager writes fixed 4 KB pages and calls `fsync` after disk mutations.
 - `engine.db` is the local backing file used by the storage engine.
 
@@ -154,8 +152,8 @@ Expected client behavior:
 This is a systems prototype, not a production database. The most important limitations are:
 
 - `DEL` is defined in the protocol but not implemented in the server.
-- Values are still limited to `MAX_VAL` (16 bytes); overflow pages are not yet used by tree operations.
-- A crash during a multi-page split can leave the tree inconsistent because there is no WAL yet.
+- Old overflow chains leak on update because there is no free list yet.
+- A crash during a multi-page insert or split can leave the tree inconsistent because there is no WAL yet.
 - Per-client input and output buffers are capped at 64 KiB; a client that cannot drain responses is backpressured and may be disconnected if the peer closes.
 - There is no authentication, encryption, replication, crash-recovery log, or concurrency control.
 - The build is Linux-specific because it uses `epoll`.
@@ -172,16 +170,18 @@ checking support multiple levels. Legacy or unknown database files are
 rejected without modification. Checksum and LSN fields are reserved, but
 checksums and WAL recovery are not active.
 
-Leaf values up to 16 bytes are inline. The page format can describe inline
-values through 256 bytes and overflow references, but the B-tree currently
-rejects values above `MAX_VAL` and does not allocate overflow pages. A crash
-during a multi-page split can leave the tree inconsistent until a WAL exists.
+Leaf values up to 256 bytes are inline. Larger values up to 4096 bytes use
+overflow chains with exactly sized chunks and cycle/type/length validation on
+reads. Updates write a new chain before switching the leaf reference; old
+pages remain allocated and leak until free-list reclamation is implemented.
+A crash during a multi-page insert or split can leave the tree inconsistent
+until a WAL exists.
 
 ## Roadmap
 
 High-impact next steps:
 
-1. Add overflow pages for values larger than `MAX_VAL`.
+1. Add a free list to reclaim unreachable overflow pages.
 2. Add a WAL and crash-recovery integration tests.
 3. Implement `DEL` with tombstones or page compaction.
 4. Add a Linux CI workflow for build and smoke-test coverage.
