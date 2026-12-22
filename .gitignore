@@ -4,6 +4,7 @@
 
 # Executables
 engine_server
+engine.db
 
 # IDE configurations
 .vscode/

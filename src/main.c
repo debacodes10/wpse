@@ -127,10 +127,10 @@ static response_status_t execute_request(cache_t *cache, btree_t *tree,
     *value_len_out = 0;
 
     if (header->opcode == OP_SET) {
-        int cache_result = cache_set(cache, key, value, header->val_len);
-        if (cache_result < 0 || btree_insert(tree, btree_key, value, header->val_len) < 0) {
+        if (btree_insert(tree, btree_key, value, header->val_len) < 0) {
             return RESPONSE_ERROR;
         }
+        if (cache_set(cache, key, value, header->val_len) < 0) return RESPONSE_ERROR;
         return RESPONSE_OK;
     }
 
