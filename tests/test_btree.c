@@ -65,6 +65,19 @@ int main(void) {
                            (const uint8_t *)&value, sizeof(value)) == 0);
     }
 
+    uint8_t long_keys[128][1024];
+    for (uint32_t index = 0; index < 128; index++) {
+        memset(long_keys[index], 'L', sizeof(long_keys[index]));
+        long_keys[index][1020] = (uint8_t)(index >> 24);
+        long_keys[index][1021] = (uint8_t)(index >> 16);
+        long_keys[index][1022] = (uint8_t)(index >> 8);
+        long_keys[index][1023] = (uint8_t)index;
+        uint32_t value = index + 70000U;
+        CHECK(btree_insert(tree, test_hash(long_keys[index], sizeof(long_keys[index])),
+                           long_keys[index], sizeof(long_keys[index]),
+                           (const uint8_t *)&value, sizeof(value)) == 0);
+    }
+
     for (uint32_t index = 0; index < TEST_KEY_COUNT; index += 37) {
         uint8_t key[32];
         uint16_t key_len = 0;
@@ -126,6 +139,12 @@ int main(void) {
         make_key(index, key, &key_len);
         uint32_t expected = index % 37 == 0 ? UINT32_MAX - index : index;
         check_value(tree, test_hash(key, key_len), key, key_len,
+                    (const uint8_t *)&expected, sizeof(expected));
+    }
+    for (uint32_t index = 0; index < 128; index++) {
+        uint32_t expected = index + 70000U;
+        check_value(tree, test_hash(long_keys[index], sizeof(long_keys[index])),
+                    long_keys[index], sizeof(long_keys[index]),
                     (const uint8_t *)&expected, sizeof(expected));
     }
     check_value(tree, maximum_key_hash, maximum_key, sizeof(maximum_key),

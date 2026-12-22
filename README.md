@@ -157,6 +157,22 @@ This is a systems prototype, not a production database. The most important limit
 - There is no authentication, encryption, replication, crash-recovery log, or concurrency control.
 - The build is Linux-specific because it uses `epoll`.
 
+## B-tree Format Migration
+
+The B-tree format codec is being introduced separately from tree operations.
+Its 4 KB pages use a common header containing a format version, a reserved
+checksum field, and an LSN. Metadata stores the root page ID and free-list
+head. Node pages use a slot directory with explicitly encoded, big-endian
+fields; cells are packed from the end of the page. Leaf records retain both
+the hash and original key bytes. Values up to 256 bytes fit inline; larger
+values reference overflow pages. The format decoder rejects unsupported
+versions and out-of-range page references.
+
+The server's current B-tree operations still use the legacy page layout until
+the leaf-operation migration is complete. During the later multi-page split
+implementation, a crash between page writes can leave the tree inconsistent;
+that risk remains until a WAL is implemented.
+
 ## Roadmap
 
 High-impact next steps:

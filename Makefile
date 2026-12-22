@@ -2,7 +2,7 @@ CC = gcc
 CFLAGS ?= -O2
 STRICT_CFLAGS = -std=c11 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Wpedantic -Werror
 CPPFLAGS += -Isrc
-SRCS = src/main.c src/network.c src/protocol.c src/cache.c src/pager.c src/btree.c
+SRCS = src/main.c src/network.c src/protocol.c src/cache.c src/pager.c src/btree.c src/btree_format.c
 OBJS = $(SRCS:.c=.o)
 TARGET = engine_server
 SANITIZER_FLAGS = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
@@ -15,8 +15,12 @@ $(TARGET): $(OBJS)
 %.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) -c $< -o $@
 
-test: $(TARGET)
+test: $(TARGET) test-format
 	python3 -m unittest discover -s tests -v
+
+test-format:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree_format.c src/btree_format.c -o /tmp/wpse-btree-format-test
+	/tmp/wpse-btree-format-test
 
 test-btree:
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(STRICT_CFLAGS) tests/test_btree.c src/btree.c src/pager.c -o /tmp/wpse-btree-test
@@ -30,4 +34,4 @@ sanitize:
 clean:
 	rm -f src/*.o $(TARGET)
 
-.PHONY: all clean test test-btree sanitize
+.PHONY: all clean test test-format test-btree sanitize
